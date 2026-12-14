@@ -1,0 +1,25 @@
+# Original firmware and extracted resources
+/original/
+
+# Local Squirrel working copies
+/scripts/
+
+# Generated files
+/build/
+*.exe
+*.dll
+/x86/
+/x64/
+
+# Development notes and logs
+/notes/
+*.log
+
+# Python
+__pycache__/
+*.pyc
+
+# Editors
+.vscode/
+.idea/
+.vs/

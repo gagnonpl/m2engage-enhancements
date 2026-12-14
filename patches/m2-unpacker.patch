@@ -1,0 +1,74 @@
+diff --git a/m2-unpacker/Program.cs b/m2-unpacker/Program.cs
+index ea784c0..757194d 100644
+--- a/m2-unpacker/Program.cs
++++ b/m2-unpacker/Program.cs
+@@ -36,8 +36,69 @@ namespace m2_unpacker
+             }
+         };
+ 
++        static int Repack(string originalArchive,
++                          string modifiedScript,
++                          string outputDir)
++        {
++            var packer = new MArchivePacker(
++                new ZStandardCodec(),
++                "nY/RHn+XH8T77",
++                64
++            );
++
++            string staging = Path.Combine(
++                Path.GetTempPath(),
++                "m2pack-" + Guid.NewGuid().ToString()
++            );
++
++            Directory.CreateDirectory(staging);
++            Directory.CreateDirectory(outputDir);
++
++            try
++            {
++                // Extract resources without decompressing them.
++                AllDataPacker.UnpackFiles(
++                    originalArchive, staging, packer);
++
++                string target = Path.Combine(
++                    staging, "system", "script",
++                    "play_standalone.nut");
++
++                // Preserve the original resource encoding.
++                if (File.Exists(target + ".m"))
++                {
++                    File.Copy(modifiedScript, target, true);
++                    packer.CompressFile(target);
++                }
++                else if (File.Exists(target))
++                {
++                    File.Copy(modifiedScript, target, true);
++                }
++                else
++                {
++                    throw new FileNotFoundException(target);
++                }
++
++                // Rebuild the complete archive.
++                AllDataPacker.Build(
++                    staging,
++                    Path.Combine(outputDir, "alldata"),
++                    packer
++                );
++
++                return 0;
++            }
++            finally
++            {
++                Directory.Delete(staging, true);
++            }
++        }
++
+         static int Main(string[] args)
+         {
++            if (args.Length == 4 && args[0] == "--repack")
++                return Repack(args[1], args[2], args[3]);
++
+             if (args.Length == 0)
+             {
+                 Console.WriteLine("No input file specified.");
