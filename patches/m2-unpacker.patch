@@ -1,15 +1,80 @@
 diff --git a/m2-unpacker/Program.cs b/m2-unpacker/Program.cs
-index ea784c0..757194d 100644
+index ea784c0..573a211 100644
 --- a/m2-unpacker/Program.cs
 +++ b/m2-unpacker/Program.cs
-@@ -36,8 +36,69 @@ namespace m2_unpacker
+@@ -36,8 +36,147 @@ namespace m2_unpacker
              }
          };
  
++        // Replace one existing resource without changing its archive encoding.
++        static void ReplaceResource(string staging, string source,
++                                    string relativePath, MArchivePacker packer)
++        {
++            string target = Path.Combine(staging, relativePath);
++            bool plainExists = File.Exists(target);
++            bool encodedExists = File.Exists(target + ".m");
++
++            if (plainExists && encodedExists)
++                throw new IOException("Ambiguous archive resource: " + relativePath);
++
++            if (encodedExists)
++            {
++                // CompressFile operates on the staging copy, not our source.
++                File.Copy(source, target, true);
++                packer.CompressFile(target);
++            }
++            else if (plainExists)
++            {
++                File.Copy(source, target, true);
++            }
++            else
++            {
++                throw new FileNotFoundException(
++                    "Resource not found in original archive: " + relativePath);
++            }
++
++            Console.WriteLine("Replaced: " + relativePath);
++        }
++
 +        static int Repack(string originalArchive,
-+                          string modifiedScript,
++                          string replacements,
 +                          string outputDir)
 +        {
++            originalArchive = Path.GetFullPath(originalArchive);
++            replacements = Path.GetFullPath(replacements);
++            outputDir = Path.GetFullPath(outputDir);
++
++            if (!File.Exists(originalArchive))
++                throw new FileNotFoundException("Original manifest not found.", originalArchive);
++
++            string originalDir = Path.GetDirectoryName(originalArchive);
++            if (!File.Exists(Path.Combine(originalDir, "alldata.bin")))
++                throw new FileNotFoundException("Original alldata.bin not found.");
++
++            if (string.Equals(originalDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
++                              outputDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
++                              StringComparison.OrdinalIgnoreCase))
++                throw new IOException("Output directory must differ from the original archive directory.");
++
++            // A directory mirrors the archive tree. A single file retains
++            // compatibility with the original play_standalone.nut command.
++            bool isDirectory = Directory.Exists(replacements);
++            string[] sources;
++            if (isDirectory)
++            {
++                sources = Directory.GetFiles(replacements, "*", SearchOption.AllDirectories);
++                if (sources.Length == 0)
++                    throw new IOException("Replacement directory is empty.");
++            }
++            else if (File.Exists(replacements))
++            {
++                sources = new[] { replacements };
++            }
++            else
++            {
++                throw new FileNotFoundException("Replacement file or directory not found.", replacements);
++            }
++
 +            var packer = new MArchivePacker(
 +                new ZStandardCodec(),
 +                "nY/RHn+XH8T77",
@@ -22,7 +87,6 @@ index ea784c0..757194d 100644
 +            );
 +
 +            Directory.CreateDirectory(staging);
-+            Directory.CreateDirectory(outputDir);
 +
 +            try
 +            {
@@ -30,32 +94,29 @@ index ea784c0..757194d 100644
 +                AllDataPacker.UnpackFiles(
 +                    originalArchive, staging, packer);
 +
-+                string target = Path.Combine(
-+                    staging, "system", "script",
-+                    "play_standalone.nut");
++                string prefix = replacements.TrimEnd(
++                    Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
++                    + Path.DirectorySeparatorChar;
 +
-+                // Preserve the original resource encoding.
-+                if (File.Exists(target + ".m"))
++                foreach (string source in sources)
 +                {
-+                    File.Copy(modifiedScript, target, true);
-+                    packer.CompressFile(target);
-+                }
-+                else if (File.Exists(target))
-+                {
-+                    File.Copy(modifiedScript, target, true);
-+                }
-+                else
-+                {
-+                    throw new FileNotFoundException(target);
++                    string relativePath = isDirectory
++                        ? source.Substring(prefix.Length)
++                        : Path.Combine("system", "script", "play_standalone.nut");
++
++                    ReplaceResource(staging, source, relativePath, packer);
 +                }
 +
-+                // Rebuild the complete archive.
++                // Rebuild once, after all replacements have succeeded.
++                Directory.CreateDirectory(outputDir);
 +                AllDataPacker.Build(
 +                    staging,
 +                    Path.Combine(outputDir, "alldata"),
 +                    packer
 +                );
 +
++                Console.WriteLine("Repacked {0} resource(s) into {1}",
++                                  sources.Length, outputDir);
 +                return 0;
 +            }
 +            finally
@@ -66,8 +127,25 @@ index ea784c0..757194d 100644
 +
          static int Main(string[] args)
          {
-+            if (args.Length == 4 && args[0] == "--repack")
-+                return Repack(args[1], args[2], args[3]);
++            if (args.Length > 0 && args[0] == "--repack")
++            {
++                if (args.Length != 4)
++                {
++                    Console.Error.WriteLine(
++                        "Usage: m2-unpacker --repack <alldata.psb.m> <replacement-directory-or-script> <output-directory>");
++                    return 1;
++                }
++
++                try
++                {
++                    return Repack(args[1], args[2], args[3]);
++                }
++                catch (Exception ex)
++                {
++                    Console.Error.WriteLine("Repack failed: " + ex.Message);
++                    return 1;
++                }
++            }
 +
              if (args.Length == 0)
              {

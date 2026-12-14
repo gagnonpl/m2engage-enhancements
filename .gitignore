@@ -25,3 +25,5 @@ __pycache__/
 .vs/
 
 m2engage_enhancements.hmod
+Unpacked alldata.bin/
+replacements/
