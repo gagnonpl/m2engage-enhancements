@@ -1,0 +1,95 @@
+#!/bin/sh
+# Run from rcS, after Hakchi preinit and before the stock game launcher.
+# Do not alter the original files or start/stop the emulator here.
+
+case "${1:-start}" in
+    start) ;;
+    *) exit 0 ;;
+esac
+
+SRC=/var/lib/m2dev
+LOG=/tmp/m2dev-boot.log
+exec >>"$LOG" 2>&1
+
+mounted_at()
+{
+    awk -v p="$1" '$5 == p { found=1 } END { exit !found }' /proc/self/mountinfo
+}
+
+verify_mount()
+{
+    awk -v p="$2" -v r="/m2dev/$1" -v d="$DEV" \
+        '$5 == p && $4 == r && $3 == d { found=1 } END { exit !found }' /proc/self/mountinfo
+}
+
+bind_one()
+{
+    mount --bind "$SRC/$1" "$2" || return 1
+    # Keep track only of mounts created by this invocation.
+    MOUNTS="$2 $MOUNTS"
+    verify_mount "$1" "$2"
+}
+
+rollback()
+{
+    for target in $MOUNTS; do
+        umount "$target" || echo "ERROR: could not roll back $target"
+    done
+    echo "M2DEV: activation failed; attempted rollback to stock"
+}
+
+activate()
+{
+    if [ -e "$SRC/disabled" ]; then
+        echo 'M2DEV: disabled; leaving stock firmware active'
+        return 0
+    fi
+    if [ -n "$(pidof m2engage)" ]; then
+        echo 'M2DEV: emulator already running; skipping activation'
+        return 1
+    fi
+
+    # Refuse unexpected firmware (the exact stock version used for development).
+    [ -f /var/squashfs/usr/game/m2engage ] || return 1
+    [ -f /usr/game/alldata.bin ] || return 1
+    [ -f /usr/game/alldata.psb.m ] || return 1
+    for target in /var/squashfs/usr/game/m2engage /usr/game/alldata.bin /usr/game/alldata.psb.m; do
+        if mounted_at "$target"; then
+            echo "M2DEV: $target already mounted; refusing to stack mounts"
+            return 1
+        fi
+    done
+    if ! (cd /var/squashfs/usr/game && printf '%s\n' 'c9ca272ecd5f79e458aa456edab2ef2d  m2engage' | md5sum -c -); then
+        echo 'M2DEV: unexpected original executable'
+        return 1
+    fi
+
+    [ -x "$SRC/m2engage_debug" ] || return 1
+    [ -s "$SRC/alldata.bin" ] || return 1
+    [ -s "$SRC/alldata.psb.m" ] || return 1
+    [ -s "$SRC/payload.md5" ] || return 1
+    # The local manifest must cover exactly these three files.
+    awk 'NF != 2 { bad=1 } $2 == "m2engage_debug" { a++ } $2 == "alldata.bin" { b++ } $2 == "alldata.psb.m" { c++ } END { exit (bad || NR != 3 || a != 1 || b != 1 || c != 1) }' "$SRC/payload.md5" || return 1
+    if ! (cd "$SRC" && md5sum -c payload.md5); then
+        echo 'M2DEV: payload integrity check failed'
+        return 1
+    fi
+
+    DEV=$(awk '$5 == "/var/lib" { print $3; exit }' /proc/self/mountinfo)
+    [ -n "$DEV" ] || return 1
+    MOUNTS=
+    if bind_one m2engage_debug /var/squashfs/usr/game/m2engage &&
+       bind_one alldata.bin /usr/game/alldata.bin &&
+       bind_one alldata.psb.m /usr/game/alldata.psb.m; then
+        echo 'M2DEV: all three development mounts verified'
+        return 0
+    fi
+    rollback
+    return 1
+}
+
+if ! activate; then
+    echo 'M2DEV: startup hook did not activate; see messages above'
+fi
+# Never abort the normal boot sequence because of this module.
+exit 0
