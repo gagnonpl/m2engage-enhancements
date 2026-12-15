@@ -1,0 +1,15 @@
+#!/bin/sh
+# Hakchi sources uninstall scripts; isolate variables and exit in a subshell.
+(
+    set -eu
+    r=${rootfs:-/var/lib/hakchi/rootfs}
+    [ -d "$r/etc/init.d" ] || { echo 'M2LOGGING: cannot locate Hakchi rootfs' >&2; exit 1; }
+    data=$(CDPATH= cd "$r/../.." && pwd -P) || exit 1
+    hook=$r/etc/init.d/S00m2logging
+    if [ -f "$hook" ]; then
+        /bin/sh "$hook" remove-logging "$data" "$r"
+    else
+        rm -f "$r/etc/m2patches/logging.enabled"
+        echo 'M2LOGGING: loader absent; no executable changed'
+    fi
+)

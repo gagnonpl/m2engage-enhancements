@@ -1,0 +1,181 @@
+#!/bin/sh
+# Logging patch: runs before the existing S01m2patches button loader.
+# No live mounts or original firmware are modified during uninstall.
+set -eu
+umask 022
+TARGET=/var/squashfs/usr/game/m2engage
+STOCK_MD5=c9ca272ecd5f79e458aa456edab2ef2d
+HEADER=7f454c46010101000000000000000000020028000100000011460100340000005c3040000204000534002000080028001b001a00
+NOTE=040000001400000003000000474e5500a38e11d18dcc529c6638ee45b4e1d7e06dd4e81f
+OFFSET1=$((0xE4314))
+ORIG1=ec68f4b1d4f89450a5b1ae6802a96b68ff2253f8260020f7faeeac6848f2
+PATCH1=002840f31780024642f20f739a4288bf1a4602a9022020f74eee00f00bb8
+orig1() { printf '\354\150\364\261\324\370\224\120\245\261\256\150\002\251\153\150\377\042\123\370\046\000\040\367\372\356\254\150\110\362'; }
+patch1() { printf '\000\050\100\363\027\200\002\106\102\362\017\163\232\102\210\277\032\106\002\251\002\040\040\367\116\356\000\360\013\270'; }
+OFFSET2=$((0xE43F8))
+ORIG2=ec68f4b1d4f89850a5b1ae6802a96b68ff2253f8260020f788eeac6848f2
+PATCH2=002840f31780024642f20f739a4288bf1a4602a9022020f7dced00f00bb8
+orig2() { printf '\354\150\364\261\324\370\230\120\245\261\256\150\002\251\153\150\377\042\123\370\046\000\040\367\210\356\254\150\110\362'; }
+patch2() { printf '\000\050\100\363\027\200\002\106\102\362\017\163\232\102\210\277\032\106\002\251\002\040\040\367\334\355\000\360\013\270'; }
+say() { printf 'M2LOGGING: %s\n' "$*"; }
+hex_at() { hexdump -v -e '1/1 "%02x"' -s "$2" -n "$3" "$1"; }
+inspect() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -x "$1" ] || return 1
+    [ "$(hex_at "$1" 0 52)" = "$HEADER" ] || return 1
+    [ "$(hex_at "$1" 368 36)" = "$NOTE" ] || return 1
+    a=$(hex_at "$1" "$OFFSET1" 30) || return 1
+    b=$(hex_at "$1" "$OFFSET2" 30) || return 1
+    case "$a:$b" in
+        "$ORIG1:$ORIG2") printf 'original\n' ;;
+        "$PATCH1:$PATCH2") printf 'patched\n' ;;
+        *) return 1 ;;
+    esac
+}
+init_paths() {
+    DIR=$1/m2patches
+    BIN=$DIR/m2engage
+    STATE=$DIR/logging.state
+    DISABLED=$DIR/disabled
+    ENABLED=$2/etc/m2patches/logging.enabled
+    BUTTON_ENABLED=$2/etc/m2patches/buttons.enabled
+    BUTTON_HOOK=$2/etc/init.d/S01m2patches
+    BUTTON_STATE=$DIR/buttons.state
+}
+set_state() {
+    t=$(mktemp "$DIR/.state.XXXXXX") || return 1
+    if ! printf '%s\n' "$1" > "$t" || ! mv -f "$t" "$STATE"; then rm -f "$t"; return 1; fi
+}
+get_state() { if [ -f "$STATE" ]; then cat "$STATE"; else printf 'none\n'; fi; }
+# Stage on the same filesystem, then atomically publish the new inode.
+rewrite() (
+    src=$1; wanted=$2
+    tmp=$(mktemp "$DIR/.m2logging.XXXXXX") || exit 1
+    trap 'rm -f "$tmp"' 0
+    trap 'exit 1' HUP INT TERM
+    cp -p "$src" "$tmp" || exit 1
+    before=$(inspect "$tmp") || exit 1
+    if [ "$before" != "$wanted" ]; then
+        case "$wanted" in
+            patched) f1=patch1; f2=patch2 ;;
+            original) f1=orig1; f2=orig2 ;;
+            *) exit 1 ;;
+        esac
+        "$f1" | dd of="$tmp" bs=1 seek="$OFFSET1" conv=notrunc 2>/dev/null || exit 1
+        "$f2" | dd of="$tmp" bs=1 seek="$OFFSET2" conv=notrunc 2>/dev/null || exit 1
+    fi
+    [ "$(inspect "$tmp")" = "$wanted" ] || exit 1
+    sync
+    mv -f "$tmp" "$BIN" || exit 1
+    sync
+)
+mount_count() { awk -v p="$TARGET" '$5==p {n++} END {print n+0}' /proc/self/mountinfo; }
+owned_mount() {
+    dev=$(awk '$5=="/var/lib" {d=$3} END {print d}' /proc/self/mountinfo)
+    [ -n "$dev" ] || return 1
+    awk -v p="$TARGET" -v d="$dev" '$5==p {n++; if ($3==d && $4=="/m2patches/m2engage") good++} END {exit !(n==1 && good==1)}' /proc/self/mountinfo || return 1
+    [ "$(stat -c '%d:%i' "$BIN")" = "$(stat -c '%d:%i' "$TARGET")" ]
+}
+prepare_logging() {
+    src=$TARGET
+    if [ -e "$BIN" ] || [ -L "$BIN" ]; then src=$BIN; fi
+    layout=$(inspect "$src") || { say "Unsupported or conflicting executable: $src"; return 1; }
+    owner=$(get_state)
+    case "$owner" in
+        none|retained)
+            if [ "$layout" = original ]; then owner=owned; else owner=borrowed; fi
+            set_state "$owner" || return 1 ;;
+        owned) ;;
+        borrowed) [ "$layout" = patched ] || { say 'Preexisting patch no longer present'; return 1; } ;;
+        *) say "Unknown ownership state: $owner"; return 1 ;;
+    esac
+    if [ "$src" != "$BIN" ] || [ "$layout" != patched ]; then rewrite "$src" patched || return 1; fi
+    [ "$(inspect "$BIN")" = patched ] || return 1
+    say "Debug logging ready ($owner)"
+}
+activate() {
+    [ ! -e "$DISABLED" ] || { say 'Shared native patches disabled'; return 0; }
+    [ -f "$ENABLED" ] || [ "$(get_state)" = retained ] || return 0
+    [ -z "$(pidof m2engage || :)" ] || { say 'Emulator already running; skip'; return 1; }
+    if [ "$(mount_count)" != 0 ]; then
+        # Never replace a live inode, including one owned by our other module.
+        say 'Existing bind mount; refusing to modify or stack'
+        return 1
+    fi
+    inspect "$TARGET" >/dev/null || { say 'Unsupported base executable'; return 1; }
+    mkdir -p "$DIR" || return 1
+    [ ! -L "$DIR" ] || return 1
+    if [ -f "$ENABLED" ]; then
+        prepare_logging || return 1
+    else
+        inspect "$BIN" >/dev/null || return 1
+        say 'Retaining unrelated executable modifications'
+    fi
+    # S01 must be able to publish its button patch before the sole bind mount.
+    if [ -f "$BUTTON_ENABLED" ] && [ -x "$BUTTON_HOOK" ]; then
+        say 'Shared executable prepared; S01m2patches will mount it'
+        return 0
+    fi
+    [ -z "$(pidof m2engage || :)" ] && [ "$(mount_count)" = 0 ] || return 1
+    mount --bind "$BIN" "$TARGET" || return 1
+    if ! owned_mount; then
+        umount "$TARGET" || say 'Could not roll back mount'
+        return 1
+    fi
+    say "Activated: $(md5sum "$TARGET")"
+}
+# An unsafe reversal must not cause the other native loader to mount the copy.
+fail_remove() {
+    say "$1; preserving shared executable and disabling shared native loader"
+    : > "$DISABLED" || return 1
+    rm -f "$hook" || return 1
+    sync
+    return 1
+}
+remove_logging() {
+    hook=$3
+    rm -f "$ENABLED" || return 1
+    [ -d "$DIR" ] || { rm -f "$hook"; return; }
+    [ ! -L "$DIR" ] || return 1
+    owner=$(get_state)
+    case "$owner" in
+        none) say 'No logging ownership record; shared copy untouched'; rm -f "$hook"; return ;;
+        retained) say 'Logging already removed; shared loader retained'; return ;;
+        owned|borrowed) ;;
+        *) fail_remove 'Unknown logging ownership'; return 1 ;;
+    esac
+    layout=$(inspect "$BIN") || { fail_remove 'Cannot verify logging locations'; return 1; }
+    if [ "$owner" = owned ] && [ "$layout" = patched ]; then
+        rewrite "$BIN" original || { fail_remove 'Logging reversal failed'; return 1; }
+    fi
+    # The button module already owns a loader, so never delete its shared image.
+    if [ -f "$BUTTON_ENABLED" ] && [ -x "$BUTTON_HOOK" ]; then
+        rm -f "$hook" "$STATE" || return 1
+        say 'Logging removed; button module retains shared executable'
+    else
+        hash=$(md5sum "$BIN") || return 1
+        if [ "${hash%% *}" = "$STOCK_MD5" ]; then
+            # Clean up an inactive retained button loader if it is ours.
+            if [ ! -f "$BUTTON_ENABLED" ] && [ -f "$BUTTON_STATE" ] && [ "$(cat "$BUTTON_STATE")" = retained ]; then
+                rm -f "$BUTTON_HOOK" "$BUTTON_STATE" || return 1
+            fi
+            rm -f "$hook" "$BIN" "$STATE" || return 1
+            say 'Stock executable restored for next boot'
+        else
+            set_state retained || return 1
+            say 'Other modifications preserved; shared loader retained for next boot'
+        fi
+    fi
+    sync
+}
+case "${1:-start}" in
+    start)
+        init_paths /var/lib ''
+        exec >>/tmp/m2logging-boot.log 2>&1
+        activate || say 'Activation skipped or failed; firmware untouched'
+        exit 0 ;;
+    remove-logging)
+        [ "$#" = 3 ] || exit 2
+        init_paths "$2" "$3"
+        remove_logging "$2" "$3" "$3/etc/init.d/S00m2logging" ;;
+    *) exit 0 ;;
+esac
