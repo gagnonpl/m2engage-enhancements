@@ -1,0 +1,49 @@
+#!/bin/sh
+# Resource-only loader; does not touch the executable or other patch modules.
+case "${1:-start}" in start) ;; *) exit 0 ;; esac
+STATE=/var/lib/m2enhancements
+PAYLOAD=/etc/m2enhancements
+CACHE=$STATE/cache
+TARGET=/usr/game
+exec >>/tmp/m2enhancements-boot.log 2>&1
+say() { printf 'M2ENHANCEMENTS: %s\n' "$*"; }
+mount_count() { awk -v p="$1" '$5==p {n++} END {print n+0}' /proc/self/mountinfo; }
+verify_mount() {
+    dev=$(awk '$5=="/var/lib" {d=$3} END {print d}' /proc/self/mountinfo)
+    [ -n "$dev" ] || return 1
+    awk -v p="$TARGET/$1" -v r="/m2enhancements/cache/$1" -v d="$dev" '$5==p {n++; if ($3==d && $4==r) good++} END {exit !(n==1 && good==1)}' /proc/self/mountinfo || return 1
+    a=$(stat -c '%d:%i' "$CACHE/$1") || return 1
+    b=$(stat -c '%d:%i' "$TARGET/$1") || return 1
+    [ "$a" = "$b" ]
+}
+activate() {
+    [ ! -e "$STATE/disabled" ] || { say 'Disabled; leaving archives unchanged'; return 0; }
+    [ -z "$(pidof m2engage 2>/dev/null)" ] || { say 'M2 already running; skipping'; return 1; }
+    # Refuse competing mounts; never replace or stack a foreign archive.
+    for f in alldata.bin alldata.psb.m; do
+        [ -f "$TARGET/$f" ] || return 1
+        if [ "$(mount_count "$TARGET/$f")" != 0 ]; then
+            say "Existing mount at $TARGET/$f; refusing to stack"
+            return 1
+        fi
+    done
+    /bin/sh "$PAYLOAD/prepare.sh" "$TARGET" "$STATE" "$PAYLOAD" || return 1
+    [ -z "$(pidof m2engage 2>/dev/null)" ] || { say 'M2 started during preparation; skipping'; return 1; }
+    for f in alldata.bin alldata.psb.m; do
+        [ "$(mount_count "$TARGET/$f")" = 0 ] || { say 'Mount appeared during preparation'; return 1; }
+    done
+    made=
+    for f in alldata.bin alldata.psb.m; do
+        if mount --bind "$CACHE/$f" "$TARGET/$f"; then
+            made="$TARGET/$f $made"
+            if verify_mount "$f"; then continue; fi
+        fi
+        say "Bind mount failed for $f; rolling back"
+        for p in $made; do umount "$p" || say "ERROR: rollback failed for $p"; done
+        return 1
+    done
+    say 'Shortcut configuration activated'
+}
+activate || say 'Activation skipped or failed; original firmware untouched'
+# Do not interrupt the normal boot process.
+exit 0

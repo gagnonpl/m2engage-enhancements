@@ -1,0 +1,27 @@
+#!/bin/sh
+# Hakchi sources uninstall scripts. Do not disturb native patches or live mounts.
+(
+    set -eu
+    r=${rootfs:-/var/lib/hakchi/rootfs}
+    [ -d "$r/etc/init.d" ] || { echo 'M2ENHANCEMENTS: cannot locate Hakchi rootfs' >&2; exit 1; }
+    data=$(CDPATH= cd "$r/../.." && pwd -P) || exit 1
+    state=$data/m2enhancements
+    # Disable next boot even if cache cleanup encounters a problem.
+    rm -f "$r/etc/init.d/S02m2enhancements"
+    [ ! -L "$state" ] || exit 1
+    if [ -d "$state" ]; then
+        cache=$state/cache
+        [ ! -L "$cache" ] || exit 1
+        rm -f "$cache/alldata.bin" "$cache/alldata.psb.m" "$state/disabled"
+        rmdir "$cache" 2>/dev/null || :
+        # Clean only private temporary build directories left by an interruption.
+        for tmp in "$state"/.build.*; do
+            [ -d "$tmp" ] && [ ! -L "$tmp" ] || continue
+            rm -f "$tmp/alldata.bin" "$tmp/alldata.psb.m"
+            rmdir "$tmp" 2>/dev/null || :
+        done
+        rmdir "$state" 2>/dev/null || :
+    fi
+    sync
+    echo 'M2ENHANCEMENTS: removed; stock archives will be used on next boot'
+)
