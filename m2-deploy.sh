@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Run from the project root in WSL. Repack by default; --no-repack reuses build/.
+# Resource-only development deployment. Native hmods remain active.
+# Run from the WSL project root; --no-repack reuses build/.
 set -euo pipefail
 host=${M2_HOST:-root@169.254.13.37}
 remote=/var/lib/m2dev
@@ -8,12 +9,31 @@ case ${1:-} in
   --no-repack) ;;
   *) echo "Usage: $0 [--no-repack]" >&2; exit 2 ;;
 esac
-# Hash the intended build on the PC, NOT whatever happens to be on NAND.
-(cd build && md5sum m2engage_debug alldata.bin alldata.psb.m > payload.md5)
-# Block another development start throughout the upload.
-# Deliberately leave this marker if any later step fails.
-ssh "$host" "mkdir /tmp/m2dev-upload.lock"
-# Remote stop must succeed before SCP can truncate the old files.
+(cd build && md5sum alldata.bin alldata.psb.m > payload.md5)
+bytes=$(($(wc -c < build/alldata.bin) + $(wc -c < build/alldata.psb.m)))
+need=$(( (bytes + 1023) / 1024 + 4096 ))
+# Never compete with the installed resource module. Uninstall it once first.
+ssh "$host" 'test ! -e /etc/init.d/S02m2enhancements && test ! -e /var/lib/m2enhancements/cache/alldata.bin' || {
+    echo "Uninstall Quick Save/Load Shortcut (resource hmod) first; keep the native hmods." >&2; exit 1;
+}
+# Leave upload marker on any failure; never launch a partial payload.
+ssh "$host" 'mkdir /tmp/m2dev-upload.lock'
 ssh "$host" '"$HOME/m2-stop.sh"'
-scp -O build/m2engage_debug build/alldata.bin build/alldata.psb.m build/payload.md5 "$host:$remote/"
-ssh "$host" "cd $remote && chmod +x m2engage_debug && md5sum -c payload.md5 && rmdir /tmp/m2dev-upload.lock && \"\$HOME/m2-start.sh\""
+ssh "$host" /bin/sh -s -- "$need" <<'REMOTE'
+set -eu
+src=/var/lib/m2dev
+[ ! -L "$src" ]
+mkdir -p "$src"
+# Stop has verified both targets are unmounted. Reclaim the previous dev
+# payload only; never touch stock files or the installed native modules.
+for f in alldata.bin alldata.psb.m payload.md5; do
+    [ ! -L "$src/$f" ]
+    if [ -e "$src/$f" ]; then [ -f "$src/$f" ]; fi
+done
+rm -f "$src/alldata.bin" "$src/alldata.psb.m" "$src/payload.md5"
+free=$(df -Pk "$src" | awk 'END {print $4}')
+case "$free" in ''|*[!0-9]*) exit 1;; esac
+[ "$free" -ge "$1" ] || { echo "Insufficient NAND space: need $1 KiB; have $free KiB" >&2; exit 1; }
+REMOTE
+scp -O build/alldata.bin build/alldata.psb.m build/payload.md5 "$host:$remote/"
+ssh "$host" "cd $remote && md5sum -c payload.md5 && rmdir /tmp/m2dev-upload.lock && \"\$HOME/m2-start.sh\""

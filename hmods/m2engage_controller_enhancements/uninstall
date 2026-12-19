@@ -3,16 +3,20 @@
 (
     set -eu
     r=${rootfs:-/var/lib/hakchi/rootfs}
-    [ -d "$r/etc/init.d" ] || { echo 'M2ENHANCEMENTS: cannot locate Hakchi rootfs' >&2; exit 1; }
+    [ -d "$r/etc/init.d" ] || { echo 'M2CONTROLLERS: cannot locate Hakchi rootfs' >&2; exit 1; }
     data=$(CDPATH= cd "$r/../.." && pwd -P) || exit 1
-    state=$data/m2enhancements
+    state=$data/m2controllers
     # Disable next boot even if cache cleanup encounters a problem.
-    rm -f "$r/etc/init.d/S02m2enhancements"
+    rm -f "$r/etc/init.d/S02m2controllers"
     [ ! -L "$state" ] || exit 1
     if [ -d "$state" ]; then
         cache=$state/cache
         [ ! -L "$cache" ] || exit 1
-        rm -f "$cache/alldata.bin" "$cache/alldata.psb.m" "$state/disabled"
+        rm -f "$cache/alldata.bin" "$cache/alldata.psb.m" "$state/disabled" "$state/xinput.map"
+        for tmp in "$state"/.profile.*; do
+            [ -f "$tmp" ] && [ ! -L "$tmp" ] || continue
+            rm -f "$tmp"
+        done
         rmdir "$cache" 2>/dev/null || :
         # Clean only private temporary build directories left by an interruption.
         for tmp in "$state"/.build.*; do
@@ -23,5 +27,5 @@
         rmdir "$state" 2>/dev/null || :
     fi
     sync
-    echo 'M2ENHANCEMENTS: removed; stock archives will be used on next boot'
+    echo 'M2CONTROLLERS: removed; reboot to restore underlying firmware and debug module (if installed)'
 )

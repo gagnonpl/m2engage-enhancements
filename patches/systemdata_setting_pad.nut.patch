@@ -1,0 +1,66 @@
+--- a/system/script/systemdata_setting_pad.nut
++++ b/system/script/systemdata_setting_pad.nut
+@@ -503,6 +503,63 @@
+   return data["_02_ex_data"][_index];
+ }
+ 
++// M2DEV: player 1 quick-state bindings. Existing extra-data fields are
++// persisted with SETTING_PAD. 0 = unassigned (or legacy shortcut fallback).
++// Slot 0 = load mask, slot 1 = save mask; leave the other six slots alone.
++function SystemDataSettingPad::m2dev_get_binding(action)
++{
++  local index = action == ShortcutFunc.STATE_LOAD ? 0 : 1;
++  local mask = this.get_ex_data(index);
++  if (mask != 0) return mask;
++
++  // Preserve assignments from the previous single-button release.
++  for (local i = 0; i < PlatFormButtonId.NUM; i++) {
++    if (this.get_shortcut(0, i) == action)
++      return ::g_emu_task.getButtonSystemKey(i);
++  }
++  return 0;
++}
++
++function SystemDataSettingPad::m2dev_set_binding(action, mask)
++{
++  local index = action == ShortcutFunc.STATE_LOAD ? 0 : 1;
++  // Remove legacy entries for this action only, including on clear.
++  for (local i = 0; i < PlatFormButtonId.NUM; i++) {
++    if (this.get_shortcut(0, i) == action)
++      this.set_shortcut(0, i, ShortcutFunc.NONE);
++  }
++  this.set_ex_data(index, mask);
++}
++
++function SystemDataSettingPad::m2dev_allowed_mask()
++{
++  // Include D-pad directions as well as the existing platform buttons.
++  // Exclude system flags (e.g. R5), pause and other assigned stock actions.
++  local allowed = KEY.DIRECTION;
++  local reserved = 0x00000004 | KEY.L2 | KEY.R5 | ::util_get_pad_key_for_menu();
++  for (local i = 0; i < PlatFormButtonId.NUM; i++) {
++    local bit = ::g_emu_task.getButtonSystemKey(i);
++    if (!bit || (bit & (bit - 1))) continue;
++    allowed = allowed | bit;
++    local action = this.get_shortcut(0, i);
++    if (action != ShortcutFunc.NONE && action != ShortcutFunc.STATE_LOAD &&
++        action != ShortcutFunc.STATE_SAVE)
++      reserved = reserved | bit;
++  }
++  return allowed & ~reserved;
++}
++
++// key(mask) need not return a mask. Query each constituent bit individually.
++function SystemDataSettingPad::m2dev_held_mask(pad, mask)
++{
++  local held = 0;
++  for (local i = 0; i < 29; i++) {
++    local bit = 1 << i;
++    if ((mask & bit) && pad.key(bit)) held = held | bit;
++  }
++  return held;
++}
++
+ // 設定処理の完了 （コントローラID単独）
+ function SystemDataSettingPad::complete_only_IDs(_is_update_system = false)
+ {

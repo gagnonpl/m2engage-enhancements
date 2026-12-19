@@ -1,0 +1,895 @@
+--- a/mode_title_select_setting.nut
++++ b/mode_title_select_setting.nut
+@@ -35,9 +35,10 @@
+ const MENU_CREDIT = 4;
+ const MENU_README = 5;
+ const MENU_SAVEINIT = 6;
+-const MENU_EXIT = 7;
+-const MENU_MAX = 8;
+-const MENU_MAIN = 9;
++const MENU_SHORTCUTS = 7;
++const MENU_EXIT = 8;
++const MENU_MAX = 9;
++const MENU_MAIN = 10;
+ 
+ const SEQ_OPEN = 0;
+ const SEQ_MAIN = 1;
+@@ -50,6 +51,808 @@
+ }
+ 
+ 
++
++// M2DEV: shortcut configuration (player 1, native SETTING_PAD storage).
++function m2dev_button_name(mask)
++{
++    switch (mask) {
++    case 0x00000001: return "A";
++    case 0x00000002: return "B";
++    case 0x00000004: return "Menu";
++    case 0x00000008: return "Start";
++    case 0x00000010: return "Right";
++    case 0x00000020: return "Left";
++    case 0x00000040: return "Up";
++    case 0x00000080: return "Down";
++    case 0x00000100: return "R";
++    case 0x00000200: return "L";
++    case 0x00000400: return "X";
++    case 0x00000800: return "Y";
++    case 0x00004000: return "C";
++    case 0x00008000: return "Z";
++    }
++    if (mask == KEY.L2) return "L2";
++    if (mask == KEY.R2) return "R2";
++    if (mask == KEY.L3) return "L3";
++    if (mask == KEY.R3) return "R3";
++    return format("0x%08X", mask);
++}
++
++function m2dev_reserved_shortcut_mask()
++{
++    return 0x00000004 | KEY.L2 | ::util_get_pad_key_for_menu();
++}
++
++function m2dev_shortcut_binding(settings, action)
++{
++    local mask = settings.m2dev_get_binding(action);
++    if (!mask) return "Unassigned";
++    local names = ::m2dev_mask_names(mask);
++    if (mask & ~settings.m2dev_allowed_mask()) names += " (reserved)";
++    return names;
++}
++
++function m2dev_wait_shortcut_release(pad)
++{
++    while (::g_frameCount.getFinishSeq() == 0 &&
++           (::g_input.key(KEY.ALL & ~KEY.R5) || pad.key(KEY.ALL & ~KEY.R5)))
++        wait(0);
++}
++
++function m2dev_store_shortcuts()
++{
++    ::g_systemdata.CheckValueChangeAutosave(SystemDataValueIndex.SETTING_PAD);
++    ::g_systemdata.TryAutosave();
++}
++
++
++function m2dev_capture_shortcut(pad, selected, settings)
++{
++    local dialog = NoticeDialog(null, null);
++    dialog.init();
++    dialog._create_console(NOTICE_DIALOG_SIZE_W, 320);
++    local header = "Configure Quick " + selected + "\n"
++        + "Press 1-3 buttons on P1 controller, release to assign\nMenu: Cancel\n\n";
++    local msg = "Waiting for input...";
++    dialog.open_by_string(header + msg, null);
++
++    ::m2dev_wait_shortcut_release(pad);
++    local allowed = settings.m2dev_allowed_mask();
++    local reserved = ::m2dev_reserved_shortcut_mask();
++    local max_buttons = 3;
++    local previous_raw = 0;
++    local held = 0;
++    local captured = 0;
++    while (::g_frameCount.getFinishSeq() == 0) {
++        if (::g_input.key(reserved) || pad.key(reserved)) break;
++        // Capture a simultaneous chord immediately on the first release
++        // of one of its selected buttons. No duration threshold.
++        // Releasing an ignored fourth button does not confirm the chord.
++        local raw = settings.m2dev_held_mask(pad, KEY.ALL & ~KEY.R5);
++        if (held && !(held & ~allowed) && (held & ~raw)) {
++            captured = held;
++            break;
++        }
++
++        local new_buttons = raw & ~previous_raw;
++        previous_raw = raw;
++        held = held & raw;
++        local count = 0;
++        for (local i = 0; i < 29; i++) {
++            if (held & (1 << i)) count++;
++        }
++        for (local i = 0; i < 29 && count < max_buttons; i++) {
++            local bit = 1 << i;
++            if (new_buttons & bit) {
++                held = held | bit;
++                count++;
++            }
++        }
++        local next_msg = "Waiting for input...";
++        if (held) {
++            next_msg = ::m2dev_mask_names(held);
++            if (held & ~allowed)
++                next_msg += "\nButton cannot be assigned.";
++            else
++                next_msg += "\nRelease to assign.";
++        }
++        if (next_msg != msg) {
++            msg = next_msg;
++            dialog.console.clear();
++            dialog.console.makeEmpty();
++            dialog.console.print(header + msg);
++            dialog.console.visible = true;
++        }
++        wait(0);
++    }
++    dialog.close();
++    return captured;
++}
++
++function m2dev_mask_names(mask)
++{
++    local names = "";
++    for (local i = 0; i < 29; i++) {
++        local bit = 1 << i;
++        if (mask & bit) {
++            if (names != "") names += " + ";
++            names += ::m2dev_button_name(bit);
++        }
++    }
++    return names == "" ? "None" : names;
++}
++
++// Query the current logical input slot each frame, including hotplug.
++// Null means disconnected; zero means connected with no buttons held.
++function m2dev_test_held(pad_id)
++{
++    if (pad_id >= ::g_inputHub.inputNum ||
++        !(::g_inputHub.connected & (1 << pad_id))) return null;
++    local pad = ::g_inputHub.inputAt(pad_id);
++    if (pad == null) return null;
++    local held = 0;
++    // Query individual bits: key(ALL) need not return a mask.
++    for (local i = 0; i < 29; i++) {
++        local bit = 1 << i;
++        if (pad.key(bit)) held = held | bit;
++    }
++    return held;
++}
++
++function m2dev_test_line(player, held)
++{
++    if (held == null) return player + ": Disconnected\nMask: --------";
++    return player + ": " + ::m2dev_mask_names(held)
++        + format("\nMask: 0x%08X", held);
++}
++
++// A stuck P2 button must not block entering or leaving Controller Test.
++function m2dev_wait_p1_release()
++{
++    while (::g_frameCount.getFinishSeq() == 0) {
++        local held = ::m2dev_test_held(0);
++        if (held == null || !(held & ~KEY.R5)) break;
++        wait(0);
++    }
++}
++
++function m2dev_controller_test()
++{
++    local dialog = NoticeDialog(null, null);
++    dialog.init();
++    dialog._create_console(NOTICE_DIALOG_SIZE_W, 400);
++    local header = "Controller Test (P1 / P2)\nHold only B on either pad to return.\n\n";
++    local p1 = ::m2dev_test_held(0);
++    local p2 = ::m2dev_test_held(1);
++    local msg = ::m2dev_test_line("P1", p1) + "\n\n"
++        + ::m2dev_test_line("P2", p2);
++    dialog.open_by_string(header + msg, null);
++    ::m2dev_wait_p1_release();
++    local previous = msg;
++    local p1_back_frames = 0;
++    local p2_back_frames = 0;
++    // Do not treat B already held when entering as a new exit gesture.
++    p2 = ::m2dev_test_held(1);
++    local p2_armed = p2 == null || !(p2 & KEY.B);
++    while (::g_frameCount.getFinishSeq() == 0) {
++        p1 = ::m2dev_test_held(0);
++        p2 = ::m2dev_test_held(1);
++        msg = ::m2dev_test_line("P1", p1) + "\n\n"
++            + ::m2dev_test_line("P2", p2);
++        if (msg != previous) {
++            dialog.console.clear();
++            dialog.console.makeEmpty();
++            dialog.console.print(header + msg);
++            dialog.console.visible = true;
++            printf("M2DEV: controller test %s\n", msg);
++            previous = msg;
++        }
++        // Each controller has an independent B-only timer. The
++        // other controller's buttons do not affect it.
++        // R5 is a controller-type indicator, not a held button.
++        if (p2 == null || !(p2 & KEY.B)) p2_armed = true;
++        p1_back_frames = p1 != null && (p1 & ~KEY.R5) == KEY.B
++            ? p1_back_frames + 1 : 0;
++        p2_back_frames = p2_armed && p2 != null && (p2 & ~KEY.R5) == KEY.B
++            ? p2_back_frames + 1 : 0;
++        if (p1_back_frames >= 60 || p2_back_frames >= 60) break;
++        wait(0);
++    }
++    dialog.close();
++}
++
++// M2DEV: gameplay remapping, using the native SETTING_PAD fields.
++// The virtual input hub, UI navigation, shortcut masks and D-pad are unchanged.
++function m2dev_remap_targets(six)
++{
++    local targets = [
++        { name = "A", flag = M2EpiPadFlag.BUTTON_A },
++        { name = "B", flag = M2EpiPadFlag.BUTTON_B },
++        { name = "C", flag = M2EpiPadFlag.BUTTON_C }
++    ];
++    if (six) {
++        targets.append({ name = "X", flag = M2EpiPadFlag.BUTTON_X });
++        targets.append({ name = "Y", flag = M2EpiPadFlag.BUTTON_Y });
++        targets.append({ name = "Z", flag = M2EpiPadFlag.BUTTON_Z });
++    }
++    targets.append({ name = "Start", flag = M2EpiPadFlag.START });
++    return targets;
++}
++
++function m2dev_remap_game_mask()
++{
++    local mask = 0;
++    foreach (target in ::m2dev_remap_targets(true))
++        mask = mask | target.flag;
++    return mask;
++}
++
++// Match the native _update_system_IDs logic. The config is normally
++// player-indexed; fixed-assignment titles may use the logical pad ID.
++function m2dev_remap_context(settings, player)
++{
++    local fixed_ids = ::get_config_is_pad_id_fixed_assign();
++    local ids = fixed_ids ? SystemEtc.getPadIdFixedArray() : settings.get_IDs();
++    if (player >= ids.len()) return null;
++    local pad_id = ids[player];
++    if (pad_id == null || pad_id < 0) return null;
++    local config_id = fixed_ids && ::get_config_is_input_config_refer_by_pad_id()
++        ? pad_id : player;
++    if (fixed_ids && ::get_config_is_input_config_refer_by_pad_id() && player > 0) {
++        for (local i = 0; i < player; i++)
++            if (ids[i] == pad_id) return null;
++    }
++    local data = settings.get_current_data();
++    if (config_id < 0 || config_id >= data["_00_pads"].len()) return null;
++    local count = data["_00_pads"][config_id]["_00_emu_key"].len();
++    if (count <= 0) return null;
++    printf("M2DEV: remap P%d pad=%d config=%d slots=%d\n",
++        player + 1, pad_id, config_id, count);
++    return { pad_id = pad_id, config_id = config_id, count = count };
++}
++
++function m2dev_remap_read(settings, context)
++{
++    local keys = [];
++    for (local i = 0; i < context.count; i++) keys.append(0);
++    settings.get_emu_key_unit(context.config_id, keys);
++    return keys;
++}
++
++// Discover the raw-mask -> native platform-slot correspondence using the
++// emulator API itself. Do not hard-code Sony-style platform button indices.
++function m2dev_remap_sources(context, current)
++{
++    local sources = {};
++    local reserved = ::m2dev_reserved_shortcut_mask();
++    local permitted = KEY.A | KEY.B | KEY.C | KEY.X | KEY.Y | KEY.Z
++        | KEY.L | KEY.R | KEY.START | KEY.R2 | KEY.L3 | KEY.R3;
++    local count = context.count < PlatFormButtonId.NUM
++        ? context.count : PlatFormButtonId.NUM;
++    for (local i = 0; i < count; i++) {
++        local bit = ::g_emu_task.getButtonSystemKey(i);
++        printf("M2DEV: remap slot=%d raw=%08X emu=%08X\n", i, bit == null ? 0 : bit, current[i]);
++        if (!bit || (bit & (bit - 1)) || (bit & reserved) || !(bit & permitted))
++            continue;
++        // Identical raw masks cannot be distinguished. Use the first slot.
++        if (!(bit in sources)) sources[bit] <- i;
++    }
++    return sources;
++}
++
++function m2dev_remap_choose(caption, options, selected, caption_height = 0)
++{
++    local param = { noticeKey = null, guideKey = null, layout = [] };
++    foreach (item in options) {
++        param.layout.append(item.id);
++        param[item.id] <- { string = item.label };
++    }
++    local overlap = SelectNoticeDialogOverlap(selected, param);
++    local dialog = NoticeDialog(overlap);
++    dialog.init();
++    if (caption_height > 0) dialog._create_console(NOTICE_DIALOG_SIZE_W, caption_height);
++    dialog.open_by_string(caption, null);
++    ::m2dev_wait_p1_release();
++    local choice = null;
++    while (::g_frameCount.getFinishSeq() == 0) {
++        if (::g_input.keyPressed(KEY.B)) break;
++        if (overlap.poll_select() == MenuFramePollResult.DECIDE) {
++            choice = overlap.get_current_itemKey();
++            break;
++        }
++        wait(0);
++    }
++    dialog.close();
++    dialog = null;
++    overlap = null;
++    ::m2dev_wait_p1_release();
++    return choice;
++}
++
++// Capture exactly one button on the chosen M2 logical input slot.
++// A release gate between steps prevents a held button from cascading.
++
++function m2dev_remap_capture(pad_id, player, name, step, total, sources, used)
++{
++    local dialog = NoticeDialog(null, null);
++    dialog.init();
++    dialog._create_console(NOTICE_DIALOG_SIZE_W, 320);
++    local header = format("P%d (input %d) - %d of %d\n", player + 1, pad_id + 1, step + 1, total)
++        + "Press the physical button for " + name + ".\n"
++        + "Menu: Cancel\n\n";
++    local previous_msg = "Release all buttons.";
++    dialog.open_by_string(header + previous_msg, null);
++    local armed = false;
++    local result = 0;
++    local reserved = ::m2dev_reserved_shortcut_mask();
++    while (::g_frameCount.getFinishSeq() == 0) {
++        local raw = ::m2dev_test_held(pad_id);
++        if (raw == null) break;
++        raw = raw & ~KEY.R5;
++        if (::g_input.key(reserved) || (raw & reserved)) break;
++        local msg = previous_msg;
++        if (!raw) {
++            armed = true;
++            msg = "Waiting for input...";
++        }
++        else if (armed) {
++            if (!(raw in sources) || (raw & (raw - 1))) {
++                msg = ::m2dev_mask_names(raw) + "\nChoose one supported button.";
++                // Require a fresh press, not a partial release of a chord.
++                armed = false;
++            }
++            else if (used & raw) {
++                msg = ::m2dev_button_name(raw) + " already assigned.";
++                armed = false;
++            }
++            else {
++                result = raw;
++                break;
++            }
++        }
++        if (msg != previous_msg) {
++            previous_msg = msg;
++            dialog.console.clear();
++            dialog.console.makeEmpty();
++            dialog.console.print(header + msg);
++            dialog.console.visible = true;
++        }
++        wait(0);
++    }
++    dialog.close();
++    return result;
++}
++
++function m2dev_remap_wait_neutral(pad_id)
++{
++    local reserved = ::m2dev_reserved_shortcut_mask();
++    while (::g_frameCount.getFinishSeq() == 0) {
++        local raw = ::m2dev_test_held(pad_id);
++        if (raw == null || ::g_input.key(reserved) || (raw & reserved))
++            return false;
++        if (!(raw & ~KEY.R5)) {
++            ::m2dev_wait_p1_release();
++            return ::g_frameCount.getFinishSeq() == 0;
++        }
++        wait(0);
++    }
++    return false;
++}
++
++// Commit once. Only six Genesis action bits and Start are changed; all
++// rapid speeds, shortcut bindings, IDs and unrelated emu flags are retained.
++function m2dev_remap_commit(settings, context, current, next)
++{
++    try {
++        settings.set_emu_key_unit(context.config_id, next);
++        // Verify native Struct writes before making the settings persistent.
++        local actual = ::m2dev_remap_read(settings, context);
++        for (local i = 0; i < next.len(); i++) {
++            if (actual[i] != next[i])
++                throw "Controller setting did not retain the requested value";
++        }
++        settings.update_system();
++    }
++    catch (e) {
++        settings.set_emu_key_unit(context.config_id, current);
++        try { settings.update_system(); } catch (ignored) {}
++        printf("M2DEV: remap apply failed: %s\n", e);
++        return "Mapping failed; previous kept.";
++    }
++    ::g_systemdata.CheckValueChangeAutosave(SystemDataValueIndex.SETTING_PAD);
++    local autosave = ::g_systemdata.get_data_setting_savedata__autosave();
++    local saved = ::g_systemdata.TryAutosave();
++    printf("M2DEV: remap committed pad=%d config=%d saved=%d\n",
++        context.pad_id, context.config_id, saved ? 1 : 0);
++    if (!autosave || ::get_backup_is_disabled()) return "Applied; autosave disabled.";
++    if (!saved) return "Applied; saving failed.";
++    return "Mapping saved.";
++}
++
++function m2dev_remap_wizard(settings, player, six)
++{
++    local context = ::m2dev_remap_context(settings, player);
++    if (context == null || ::m2dev_test_held(context.pad_id) == null)
++        return "Controller not connected.";
++    local current = ::m2dev_remap_read(settings, context);
++    local sources = ::m2dev_remap_sources(context, current);
++    local targets = ::m2dev_remap_targets(six);
++    if (sources.len() < targets.len()) return "Not enough supported buttons.";
++
++    local used = 0;
++    local bits = [];
++    foreach (i, target in targets) {
++        local bit = ::m2dev_remap_capture(context.pad_id, player, target.name,
++            i, targets.len(), sources, used);
++        if (!bit) return "Cancelled; previous kept.";
++        bits.append(bit);
++        used = used | bit;
++    }
++    if (!::m2dev_remap_wait_neutral(context.pad_id))
++        return "Cancelled; previous kept.";
++
++    // Show the complete mapping before applying. Game button = raw M2 button.
++    local summary = format("Apply P%d mapping?\n", player + 1)
++        + "Game = detected button\n";
++    foreach (i, target in targets) {
++        if (i != 0) summary += (i % 3 == 0 ? "\n" : "    ");
++        summary += target.name + "=" + ::m2dev_button_name(bits[i]);
++    }
++    local answer = ::m2dev_remap_choose(summary,
++        [{ id = "Apply", label = "Apply and Save" },
++         { id = "Cancel", label = "Cancel" }], "Apply");
++    if (answer != "Apply" || ::g_frameCount.getFinishSeq() != 0)
++        return "Cancelled; previous kept.";
++
++    local mask = ::m2dev_remap_game_mask();
++    local next = [];
++    foreach (key in current) next.append(key & ~mask);
++    foreach (i, target in targets) {
++        local slot = sources[bits[i]];
++        next[slot] = next[slot] | target.flag;
++        printf("M2DEV: remap P%d game=%s raw=%08X slot=%d flag=%08X\n",
++            player + 1, target.name, bits[i], slot, target.flag);
++    }
++    return ::m2dev_remap_commit(settings, context, current, next);
++}
++
++function m2dev_remap_reset(settings, player)
++{
++    local context = ::m2dev_remap_context(settings, player);
++    if (context == null) return "Player unavailable.";
++    local answer = ::m2dev_remap_choose(format("Restore P%d default game buttons?\n"
++        + "Shortcuts will be kept.", player + 1),
++        [{ id = "Reset", label = "Restore Defaults" },
++         { id = "Cancel", label = "Cancel" }], "Cancel");
++    if (answer != "Reset" || ::g_frameCount.getFinishSeq() != 0)
++        return "Cancelled; previous kept.";
++    // Obtain the exact same defaults used by native _init_set_pad(),
++    // without invoking SystemDataSettingPad.init() (which resets shortcuts).
++    local config = ::get_current_title_prof().controller;
++    local init_list = settings._get_init_list_from_config(context.config_id,
++        config, "init_emu_key", "emu_key");
++    local current = ::m2dev_remap_read(settings, context);
++    local mask = ::m2dev_remap_game_mask();
++    local next = [];
++    foreach (i, key in current) {
++        local def = 0;
++        if (i < init_list.len()) {
++            local entry = init_list[i];
++            def = (typeof entry == "table" && "key" in entry) ? entry.key : entry;
++        }
++        next.append((key & ~mask) | (def & mask));
++    }
++    return ::m2dev_remap_commit(settings, context, current, next);
++}
++
++function m2dev_remap_view(settings, player)
++{
++    local context = ::m2dev_remap_context(settings, player);
++    if (context == null) return "Player unavailable.";
++    local current = ::m2dev_remap_read(settings, context);
++    local count = context.count < PlatFormButtonId.NUM
++        ? context.count : PlatFormButtonId.NUM;
++    local text = format("P%d Current Game Mapping\n", player + 1)
++        + "Game = detected button";
++    foreach (target in ::m2dev_remap_targets(true)) {
++        local raw = 0;
++        for (local i = 0; i < count; i++) {
++            if (current[i] & target.flag) {
++                local bit = ::g_emu_task.getButtonSystemKey(i);
++                if (bit) raw = raw | bit;
++            }
++        }
++        text += "\n" + target.name + " = " + ::m2dev_mask_names(raw);
++    }
++    local dialog = NoticeDialog(null, null);
++    dialog.init();
++    dialog._create_console(NOTICE_DIALOG_SIZE_W, 400);
++    dialog.open_by_string(text, "GuideBody__CLOSE");
++    ::m2dev_wait_p1_release();
++    while (::g_frameCount.getFinishSeq() == 0) {
++        if (::g_input.keyPressed(KEY.A) || ::g_input.keyPressed(KEY.B)) break;
++        wait(0);
++    }
++    dialog.close();
++    ::m2dev_wait_p1_release();
++    return "";
++}
++
++function m2dev_remap_player_menu(settings, player)
++{
++    local selected = "Six";
++    local status = "";
++    while (::g_frameCount.getFinishSeq() == 0) {
++        local caption = format("P%d Game Button Mapping\nA: Select    B: Back", player + 1);
++        if (status != "") caption += "\n" + status;
++        local choice = ::m2dev_remap_choose(caption,
++            [{ id = "Six", label = "Configure 6-button pad" },
++             { id = "Three", label = "Configure 3-button pad" },
++             { id = "View", label = "View Current Mapping" },
++             { id = "Back", label = "Return" }], selected);
++        if (choice == null || choice == "Back" || ::g_frameCount.getFinishSeq() != 0)
++            return;
++        selected = choice;
++        try {
++            if (choice == "View")
++                status = ::m2dev_remap_view(settings, player);
++            else
++                status = ::m2dev_remap_wizard(settings, player, choice == "Six");
++        }
++        catch (e) {
++            printf("M2DEV: remap exception: %s\n", e);
++            status = "Mapping error. See game log.";
++        }
++    }
++}
++
++
++function m2dev_remap_menu(settings)
++{
++    local selected = "P1";
++    local status = "";
++    while (::g_frameCount.getFinishSeq() == 0) {
++        local caption = "In-game button mapping\n"
++            + "This will only have an effect during gameplay.\n"
++            + "Menu mappings (e.g. Confirm and Cancel buttons)\n"
++            + "remain unchanged";
++        if (status != "") caption += "\n" + status;
++        local choice = ::m2dev_remap_choose(caption,
++            [{ id = "P1", label = "Player 1" },
++             { id = "P2", label = "Player 2" },
++             { id = "Reset", label = "Restore Defaults" },
++             { id = "Back", label = "Return" }], selected, 260);
++        if (choice == null || choice == "Back" || ::g_frameCount.getFinishSeq() != 0)
++            return;
++        selected = choice;
++        status = "";
++        if (choice == "Reset") {
++            local player = ::m2dev_remap_choose("Restore default game buttons for:",
++                [{ id = "P1", label = "Player 1" },
++                 { id = "P2", label = "Player 2" },
++                 { id = "Back", label = "Cancel" }], "Back");
++            if (player == "P1" || player == "P2") {
++                try {
++                    status = ::m2dev_remap_reset(settings, player == "P1" ? 0 : 1);
++                }
++                catch (e) {
++                    printf("M2DEV: remap reset exception: %s\n", e);
++                    status = "Mapping error. See game log.";
++                }
++            }
++        }
++        else {
++            ::m2dev_remap_player_menu(settings, choice == "P1" ? 0 : 1);
++        }
++    }
++}
++
++// M2DEV: physical-to-virtual XInput remapping, using the verified
++// Squirrel/Linux bridge and a clean exit of the whole frontend process tree.
++// Capture currently translated raw M2 button masks. The helper composes
++// this permutation with the currently active descriptors.
++function m2dev_xinput_apply(map, summary)
++{
++    local answer = ::m2dev_remap_choose(summary + "\nThe emulator will restart.",
++        [{ id = "Apply", label = "Apply and Restart" },
++         { id = "Cancel", label = "Cancel" }], "Cancel");
++    if (answer != "Apply" || ::g_frameCount.getFinishSeq() != 0)
++        return "Cancelled; previous kept.";
++    if (!::g_systemdata.TryAutosave() || ::g_frameCount.getFinishSeq() != 0)
++        return "Could not finish autosave.";
++    ::g_frameCount.logFileWrite("M2REMAP:XINPUT:" + map);
++    printf("M2DEV: XInput mapping request %s\n", map);
++    // RebootGame() only respawns the inner M2 child. ExitGame() returns
++    // all the way to the Hakchi launcher, releasing sntool and uinput.
++    SystemEtc.ExitGame();
++    return "Emulator did not exit; see log.";
++}
++
++function m2dev_xinput_wizard(player)
++{
++    // These are the same logical input slots used by Controller Test.
++    if (::m2dev_test_held(player) == null)
++        return "Controller not connected.";
++    local targets = ["A", "B", "C", "X", "Y", "Z", "L", "R"];
++    local sources = {};
++    foreach (bit in [0x00000001, 0x00000002, 0x00004000, 0x00000400,
++                      0x00000800, 0x00008000, 0x00000200, 0x00000100])
++        sources[bit] <- true;
++
++    local used = 0;
++    local bits = [];
++    foreach (i, name in targets) {
++        local bit = ::m2dev_remap_capture(player, player, name,
++            i, targets.len(), sources, used);
++        if (!bit) return "Cancelled; previous kept.";
++        bits.append(bit);
++        used = used | bit;
++    }
++    if (!::m2dev_remap_wait_neutral(player))
++        return "Cancelled; previous kept.";
++
++    local map = "";
++    local summary = "Apply mapping to all matching pads?\nNew = detected button\n";
++    foreach (i, name in targets) {
++        local detected = ::m2dev_button_name(bits[i]);
++        map += detected;
++        if (i != 0) summary += (i % 3 == 0 ? "\n" : "    ");
++        summary += name + "=" + detected;
++    }
++    return ::m2dev_xinput_apply(map, summary);
++}
++
++
++function m2dev_xinput_menu()
++{
++    local selected = "P1";
++    local status = "";
++    while (::g_frameCount.getFinishSeq() == 0) {
++        local caption = "Xbox 360-compatible controller mapping\n"
++            + "This will change the button mapping for both the menu\n"
++            + "(e.g. Confirm and Cancel buttons) and gameplay.\n"
++            + "This only affects controllers with USB ID 045e:028e\n"
++            + "(e.g. Xbox 360, Retro-Bit 8-button pad in USB XInput).";
++        if (status != "") caption += "\n" + status;
++        local choice = ::m2dev_remap_choose(caption,
++            [{ id = "P1", label = "Player 1" },
++             { id = "P2", label = "Player 2" },
++             { id = "Reset", label = "Restore Defaults" },
++             { id = "Back", label = "Return" }], selected, 300);
++        if (choice == null || choice == "Back" || ::g_frameCount.getFinishSeq() != 0)
++            return;
++        selected = choice;
++        if (choice == "Reset")
++            status = ::m2dev_xinput_apply("RESET", "Restore original Xbox 360 mapping?\nAll matching controllers affected.");
++        else
++            status = ::m2dev_xinput_wizard(choice == "P1" ? 0 : 1);
++    }
++}
++
++function m2dev_controller_mapping_menu(settings)
++{
++    local selected = "XInput";
++    while (::g_frameCount.getFinishSeq() == 0) {
++        local choice = ::m2dev_remap_choose("Button Mapping\nA: Select    B: Back",
++            [{ id = "XInput", label = "System-wide Mapping (Xbox 360-compatible)" },
++             { id = "Game", label = "In-game Mapping" },
++             { id = "Back", label = "Return" }], selected);
++        if (choice == null || choice == "Back" || ::g_frameCount.getFinishSeq() != 0)
++            return;
++        selected = choice;
++        if (choice == "XInput")
++            ::m2dev_xinput_menu();
++        else
++            ::m2dev_remap_menu(settings);
++    }
++}
++
++function m2dev_shortcut_menu()
++{
++    if (::g_inputHub.inputNum <= 0) return;
++    local pad = ::g_inputHub.inputAt(0);
++    local settings = ::g_systemdata.get_value(SystemDataValueIndex.SETTING_PAD);
++    local selected = "Load";
++    local status = "";
++    while (::g_frameCount.getFinishSeq() == 0) {
++        local param = {
++            noticeKey = null,
++            guideKey = null,
++            layout = ["Load", "Save", "Clear", "Test", "Mapping", "Back"],
++            Save = { string = "Quick Save (P1): " + ::m2dev_shortcut_binding(settings, ShortcutFunc.STATE_SAVE) },
++            Load = { string = "Quick Load (P1): " + ::m2dev_shortcut_binding(settings, ShortcutFunc.STATE_LOAD) },
++            Clear = { string = "Clear Assignments" },
++            Test = { string = "Controller Test" },
++            Mapping = { string = "Button Mapping" },
++            Back = { string = "Return" }
++        };
++        local overlap = SelectNoticeDialogOverlap(selected, param);
++        local dialog = NoticeDialog(overlap);
++        dialog.init();
++        local caption = "Controller Configuration\nA: Select  B: Back";
++        if (status != "") caption += "\n" + status;
++        dialog.open_by_string(caption, null);
++        ::m2dev_wait_p1_release();
++        local choice = null;
++        while (::g_frameCount.getFinishSeq() == 0) {
++            if (::g_input.keyPressed(KEY.B)) break;
++            if (overlap.poll_select() == MenuFramePollResult.DECIDE) {
++                choice = overlap.get_current_itemKey();
++                break;
++            }
++            wait(0);
++        }
++        dialog.close();
++        dialog = null;
++        overlap = null;
++        if (choice == "Test" || choice == "Mapping" || choice == "Back" || choice == null)
++            ::m2dev_wait_p1_release();
++        else
++            ::m2dev_wait_shortcut_release(pad);
++        if (choice == null || choice == "Back" || ::g_frameCount.getFinishSeq() != 0)
++            break;
++        selected = choice;
++        status = "";
++        if (choice == "Mapping") {
++            ::m2dev_controller_mapping_menu(settings);
++            continue;
++        }
++        if (choice == "Test") {
++            ::m2dev_controller_test();
++            continue;
++        }
++        if (choice == "Clear") {
++            settings.m2dev_set_binding(ShortcutFunc.STATE_LOAD, 0);
++            settings.m2dev_set_binding(ShortcutFunc.STATE_SAVE, 0);
++            ::m2dev_store_shortcuts();
++            status = "Save/load assignments cleared.";
++            continue;
++        }
++        local action = choice == "Save" ? ShortcutFunc.STATE_SAVE : ShortcutFunc.STATE_LOAD;
++        local pressed = ::m2dev_capture_shortcut(pad, choice, settings);
++        if (::g_frameCount.getFinishSeq() != 0) break;
++        if (!pressed || (pressed & ~settings.m2dev_allowed_mask())) {
++            status = "Cancelled or reserved button.";
++            continue;
++        }
++        local other = action == ShortcutFunc.STATE_LOAD ? ShortcutFunc.STATE_SAVE : ShortcutFunc.STATE_LOAD;
++        local other_mask = settings.m2dev_get_binding(other);
++        // Equal masks and either subset relationship are ambiguous.
++        if (other_mask && ((pressed & other_mask) == pressed ||
++                           (pressed & other_mask) == other_mask)) {
++            local other_name = "Quick " + (choice == "Save" ? "Load" : "Save");
++            local reason;
++            if (pressed == other_mask)
++                reason = "Already assigned to " + other_name + ".";
++            else if ((pressed & other_mask) == pressed)
++                reason = "New shortcut is a subset of " + other_name + ".";
++            else
++                reason = "New shortcut is a superset of " + other_name + ".";
++
++            local error_dialog = NoticeDialog(null, null);
++            error_dialog.init();
++            error_dialog.open_by_string("Quick " + choice + " assignment failed.\n\n"
++                + reason + "\n\nPrevious assignment kept.", "GuideBody__CLOSE");
++            // Show the error immediately, but do not let a held capture
++            // button (especially A) acknowledge it accidentally.
++            ::m2dev_wait_shortcut_release(pad);
++            while (::g_frameCount.getFinishSeq() == 0) {
++                if (::g_input.keyPressed(KEY.A)) break;
++                wait(0);
++            }
++            error_dialog.close();
++            continue;
++        }
++        settings.m2dev_set_binding(action, pressed);
++        ::m2dev_store_shortcuts();
++        printf("M2DEV: devid=%d mask=%08X action=%d\n",
++            ::get_current_title_dev_id(), pressed, action);
++        status = "Quick " + choice + " assigned.";
++        ::m2dev_wait_shortcut_release(pad);
++    }
++    ::m2dev_wait_p1_release();
++}
++
+ class MenuSettingBase {
+ 
+ 	m_loop_exit          = null;		//ポーズ終了
+@@ -70,6 +873,7 @@
+ 
+   m_layer = null;
+ 	m_motion_bg = null;		//背景
++    m_motion_shortcut_bg = null; // M2DEV: additional Settings button
+ 
+ 	m_motion_cur = null;
+ 
+@@ -157,6 +961,18 @@
+ 		m_motion_bg.independentLayerInherit = true;
+ 		m_motion_bg.progress();
+ 
++        // The stock setting/setting_set motion draws seven full-width
++        // common_parts/button_bk instances, but none at Y=156.
++        // Reuse the exact same motion on the same background layer.
++        m_motion_shortcut_bg = Motion(m_layer);
++        m_motion_shortcut_bg.chara = "common_parts";
++        m_motion_shortcut_bg.motion = "button_bk";
++        m_motion_shortcut_bg.opacity = 255;
++        m_motion_shortcut_bg.visible = false;
++        m_motion_shortcut_bg.independentLayerInherit = true;
++        m_motion_shortcut_bg.setCoord(0, 156);
++        m_motion_shortcut_bg.progress();
++
+ 		m_motion_bg.setVariable("lang", m_current_language);
+ 		printf("m_indexLang=%d\n", m_indexLang );
+ 
+@@ -400,7 +1216,11 @@
+ 								m_indexSaveInit = 1;
+ 								m_motion_cur.setScreenCorsol( 2 );
+ 								break;
+-							case MENU_EXIT:
++							case MENU_SHORTCUTS:
++                                ::m2dev_shortcut_menu();
++                                m_keywait = KEYWAIT;
++                                break;
++                            case MENU_EXIT:
+ 								m_seq = SEQ_CLOSE;
+ 								break;
+ 							}
+@@ -857,6 +1677,10 @@
+ 				break;
+ 			}
+ 
++            // Only show our standalone motion on the main Settings page,
++            // not during opening/closing animations or on sub-pages.
++            m_motion_shortcut_bg.visible = (m_seq == SEQ_MAIN && m_mode == 0);
++
+ 			//カーソル位置を設定
+ 			local pos = getCurPosition(m_index);
+ 			if( m_mode == 1 )
+@@ -926,7 +1750,7 @@
+ 	function getCurPosition( index )
+ 	{
+ 		local posx = [0,0,0,0,0,0,0,0,0,0];
+-		local posy = [-208,-156,-104,-52,0, 52, 104, 208];
++		local posy = [-208,-156,-104,-52,0, 52, 104, 156, 208];
+ 		
+ 		
+ 		local position = { x = posx[index], y = posy[index] };
+@@ -1125,6 +1949,9 @@
+ 				local str = get_item_string(textData[idxname]);
+ 
+ 				local idx = i - 1;
++                // MAIN already contains a blank row at index 7.
++                if (type == MENU_MAIN && idx == MENU_SHORTCUTS)
++                    str = "Controller Configuration";
+ 				m_text.append( Indicator(m_layerText, rsc.find(font_path2)) );
+ 				m_text[idx].visible = true;
+ 				m_text[idx].setRecognizeTag(true);

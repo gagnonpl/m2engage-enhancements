@@ -1,0 +1,91 @@
+#!/bin/sh
+# All-or-nothing boot activation. The native debug module, if present,
+# executes first (S00m2logging); we deliberately read its active verified
+# image and mount one private composite on top, without editing its files.
+case "${1:-start}" in start) ;; *) exit 0;; esac
+set -eu
+umask 077
+STATE=/var/lib/m2controllers
+RUN=/tmp/m2controllers
+PAY=/etc/m2controllers
+NATIVE=/var/squashfs/usr/game/m2engage
+SNTOOL=/bin/sntool
+GAME=/usr/game
+LOG=/tmp/m2controllers-boot.log
+exec >> "$LOG" 2>&1
+say() { printf 'M2CONTROLLERS: %s\n' "$*"; }
+die() { say "ERROR: $*"; exit 1; }
+count() { awk -v p="$1" '$5==p {n++} END {print n+0}' /proc/self/mountinfo; }
+same_inode() {
+    a=$(stat -c '%d:%i' "$1") || return 1
+    b=$(stat -c '%d:%i' "$2") || return 1
+    [ "$a" = "$b" ]
+}
+stopped() { [ -z "$(pidof m2engage 2>/dev/null || :)" ]; }
+made=
+created=0
+committed=0
+finish() {
+    rc=$?
+    trap - 0
+    if [ "$committed" != 1 ]; then
+        okay=1
+        for p in $made; do
+            if ! umount "$p"; then say "ERROR: rollback failed for $p; reboot"; okay=0; fi
+        done
+        if [ "$created" = 1 ] && [ "$okay" = 1 ]; then rm -rf "$RUN" || :; fi
+        [ "$rc" = 0 ] || say 'Activation skipped or failed; original firmware not written'
+    fi
+    # Never block the normal Hakchi boot.
+    exit 0
+}
+trap finish 0
+trap 'exit 1' HUP INT TERM
+bind_one() {
+    src=$1; dst=$2; before=$3
+    [ "$(count "$dst")" = "$before" ] || die "Unexpected mount at $dst"
+    stopped || die "Frontend already running"
+    mount --bind "$src" "$dst" || die "Bind mount failed at $dst"
+    made="$dst $made"
+    [ "$(count "$dst")" = "$((before+1))" ] && same_inode "$src" "$dst" ||
+        die "Mount verification failed at $dst"
+}
+[ ! -e "$STATE/disabled" ] || { say 'Disabled; no mounts made'; exit 0; }
+[ ! -f /etc/m2patches/buttons.enabled ] && [ ! -f /etc/init.d/S02m2enhancements ] ||
+    die 'Uninstall the old Extended Buttons and Quick Save/Load modules first'
+[ ! -L "$STATE" ] && [ ! -e "$RUN" ] && [ ! -L "$RUN" ] ||
+    die 'Unexpected state path or already activated; reboot'
+stopped || die 'Frontend already running'
+MOON=$(readlink -f /etc/init.d/moon-game) || die 'Cannot resolve moon-game'
+[ -f "$MOON" ] && [ -f "$SNTOOL" ] && [ -f "$NATIVE" ] || die 'Missing launcher/executable'
+for p in "$SNTOOL" "$GAME/alldata.bin" "$GAME/alldata.psb.m"; do
+    [ "$(count "$p")" = 0 ] || die "Foreign mount at $p"
+done
+# Hakchi may already bind its own moon-game script. We patch the actual
+# active script and stack only our verified copy, preserving that mount.
+moon_count=$(count "$MOON")
+[ "$moon_count" -le 1 ] || die 'Unexpected stacked moon-game mounts'
+native_count=$(count "$NATIVE")
+case "$native_count" in
+    0) ;;
+    1) [ -f /var/lib/m2patches/m2engage ] &&
+       same_inode /var/lib/m2patches/m2engage "$NATIVE" ||
+       die 'Foreign native mount';;
+    *) die 'Unexpected stacked native mounts';;
+esac
+mkdir -p "$STATE" || die 'Cannot create persistent state'
+mkdir -m 700 "$RUN" || die 'Cannot create runtime directory'
+created=1
+# Prepare and verify every image BEFORE making any bind mount.
+sh "$PAY/patch-moon-game.sh" "$MOON" "$RUN/moon-game" || die 'Unsupported launcher'
+sh "$PAY/patch-native.sh" "$NATIVE" "$RUN/m2engage" || die 'Native preparation failed'
+sh "$PAY/xinput.sh" --prepare-boot || die 'XInput preparation failed'
+sh "$PAY/prepare-resources.sh" "$GAME" "$STATE" "$PAY" || die 'Resource preparation failed'
+# Verify dependency order and roll back only mounts we made, in reverse order.
+bind_one "$RUN/m2engage" "$NATIVE" "$native_count"
+bind_one "$RUN/active-a" "$SNTOOL" 0
+bind_one "$STATE/cache/alldata.bin" "$GAME/alldata.bin" 0
+bind_one "$STATE/cache/alldata.psb.m" "$GAME/alldata.psb.m" 0
+bind_one "$RUN/moon-game" "$MOON" "$moon_count"
+committed=1
+say 'Controller enhancements activated'

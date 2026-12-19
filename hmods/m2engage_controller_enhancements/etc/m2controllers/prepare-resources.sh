@@ -7,7 +7,7 @@ stock=$1
 state=$2
 payload=$3
 cache=$state/cache
-say() { printf 'M2ENHANCEMENTS: %s\n' "$*"; }
+say() { printf 'M2CONTROLLERS: %s\n' "$*"; }
 fail() { say "$*" >&2; exit 1; }
 verify() { (cd "$1" && md5sum -c "$2"); }
 for f in stock.md5 output.md5 payload.md5 append.bin alldata.psb.m; do

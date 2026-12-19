@@ -1,0 +1,193 @@
+--- a/system/script/play_standalone.nut
++++ b/system/script/play_standalone.nut
+@@ -6,8 +6,145 @@
+ 
+ s_ratio <- null;
+ 
++
++// Quick-state shortcut masks are stored in SystemDataSettingPad.
++
++function m2dev_quick_state(_save, _pad_id, _title_control)
++{
++  local settings = ::g_systemdata.get_value(
++    SystemDataValueIndex.SETTING_PAD
++  );
++
++  printf("M2DEV: devid=%d pack_index=%d game=%d save=%08X load=%08X\n",
++    ::get_current_title_dev_id(),
++    ::get_current_title_in_pack_index(),
++    ::getlastIndex(),
++    settings.m2dev_get_binding(ShortcutFunc.STATE_SAVE),
++    settings.m2dev_get_binding(ShortcutFunc.STATE_LOAD));
++
++  if (::get_backup_is_disabled())
++    return false;
++
++  local game_index = ::getlastIndex();
++  local slot = ::g_saveIndex;
++  if (game_index == null || game_index < 0 ||
++      slot == null || slot < 0 || slot >= 4) {
++    printf("M2DEV: Invalid game or slot\n");
++    return false;
++  }
++
++  local fileid = game_index * 4 + slot;
++  local old_pause = ::g_emu_task.pause;
++  local capture_created = false;
++  local res = false;
++
++  printf("M2DEV: %s game=%d slot=%d fileid=%d\n",
++         _save ? "SAVE" : "LOAD", game_index, slot + 1, fileid);
++
++  try {
++    local flags = ::g_systemdata.get_value(SystemDataValueIndex.BACKUP_FLAGS);
++    if (_save) {
++      // The retail menu has lock fields for game indices 0 through 49.
++      // Fail closed if we cannot check the lock.
++      if (game_index >= 50) {
++        printf("M2DEV: No lock field for this game; save refused\n");
++        return false;
++      }
++      local getter = format("get_%02d_lockdata%02d", game_index + 10, game_index);
++      if (flags[getter]() & (1 << slot)) {
++        printf("M2DEV: Slot is locked; save refused\n");
++        return false;
++      }
++    }
++
++    ::g_emu_task.pause = true;
++    ::set_list_control_pad_id(_pad_id);
++
++    if (_save) {
++      // Mirror pause_main.init() and its confirmed save path.
++      ::g_emu_task.updateEmuScreen();
++      capture_created = true;
++      ::create_savedata_capture();
++      ::g_systemdata.capture_system_all();
++      ::g_systemdata.CheckValueChangeAutosave(SystemDataValueIndex.WORK_MEDAL);
++      res = ::save_state_data(fileid);
++      if (res) {
++        ::g_systemdata.CheckValueChangeAutosave(SystemDataValueIndex.BACKUP_FLAGS);
++        flags.set_63_stateSavet(1);
++        ::g_frameCount.initfileSave();
++      }
++    }
++    else {
++      // Explicit file ID uses the native autoload path.
++      res = ::load_state_data(fileid);
++      if (res) {
++        wait(0);
++        if (_title_control != null)
++          _title_control.sys_initialize(false, ::g_emu_task, ::g_systemdata, true);
++      }
++    }
++  }
++  catch (e) {
++    printf("M2DEV: State operation exception: %s\n", e);
++    res = false;
++  }
++
++  if (capture_created) {
++    try {
++      ::release_savedata_capture();
++    }
++    catch (e) {
++      printf("M2DEV: Capture cleanup exception: %s\n", e);
++    }
++  }
++  ::g_emu_task.pause = old_pause;
++  printf("M2DEV: %s %s\n", _save ? "SAVE" : "LOAD", res ? "OK" : "FAILED");
++  return res;
++}
++
++function m2dev_check_shortcuts(_disable_state_save, _title_control, state)
++{
++  local pad_id = 0;
++  if (pad_id >= ::g_inputHub.inputNum || !(::g_inputHub.connected & (1 << pad_id))) {
++    // Do not activate an already-held combination on reconnect.
++    state.load = true;
++    state.save = true;
++    return;
++  }
++
++  local pad = ::g_inputHub.inputAt(pad_id);
++  local settings = ::g_systemdata.get_value(SystemDataValueIndex.SETTING_PAD);
++  local allowed = settings.m2dev_allowed_mask();
++  local load_mask = settings.m2dev_get_binding(ShortcutFunc.STATE_LOAD);
++  local save_mask = settings.m2dev_get_binding(ShortcutFunc.STATE_SAVE);
++  if (load_mask & ~allowed) load_mask = 0;
++  if (save_mask & ~allowed) save_mask = 0;
++  // Fail closed if externally changed/old data contains ambiguous bindings.
++  if (load_mask && save_mask && ((load_mask & save_mask) == load_mask ||
++                                 (load_mask & save_mask) == save_mask)) {
++    state.load = true;
++    state.save = true;
++    return;
++  }
++  local held = settings.m2dev_held_mask(pad, load_mask | save_mask);
++  local load_on = load_mask != 0 && (held & load_mask) == load_mask;
++  local save_on = save_mask != 0 && (held & save_mask) == save_mask;
++  local load_edge = load_on && !state.load;
++  local save_edge = save_on && !state.save;
++  // Latch before the save/load call, since it may yield or take several frames.
++  state.load = load_on;
++  state.save = save_on;
++  // Both active is ambiguous, even if their masks are not subsets.
++  if (load_on && save_on) return;
++  if (load_edge)
++    ::m2dev_quick_state(false, pad_id, _title_control);
++  else if (save_edge && !_disable_state_save)
++    ::m2dev_quick_state(true, pad_id, _title_control);
++}
++
+ function play_standalone(_play_replay = false, _replay_mode = BackupGameMode.NORMAL, _disable_sns = false)
+ {
++
+ 	s_buttonCount = 0;
+ 	s_ratio = 0;
+ 	s_buttonReset = 0;
+@@ -116,6 +253,8 @@
+   local game_exit   = 0;
+   local debug_value = _play_standalone_get_debug_value();
+   local latencyRegion = DrawLatencyInPlayerControlRegion(_play_replay);
++  // Require release before the first activation or after a pause.
++  local m2dev_shortcut_state = { load = true, save = true };
+ 
+   local network_replay_control = null;
+   if ( _play_replay && _replay_mode == BackupGameMode.NETWORK ) {
+@@ -207,6 +346,8 @@
+     // pauseキー入力検出 pauseした方がよい状況かも検出
+     local paused_by_pad_key = input.keyPressed(::util_get_pad_key_for_menu()) | input.keyPressed(KEY.L2) | menu;
+     if ( _paused_start || paused_by_pad_key || SystemEtc.IsNeedPausing() || _play_standalone_is_need_pausing(_play_replay, _title_control) ) {
++      m2dev_shortcut_state.load = true;
++      m2dev_shortcut_state.save = true;
+       _paused_start = false;
+       local pause_pad_id = paused_by_pad_key ? ::util_get_start_pad_id( ::util_get_pad_key_for_menu() ) : null;
+       local pause_result = ::_play_pause(session, _play_replay, _replay_mode, _title_control, pause_pad_id);
+@@ -215,9 +356,26 @@
+         break; // モード終了
+     }
+ 
++    // M2DEV: Only handle shortcuts when the normal pause menu was not opened.
++    else if ( !_play_replay && !::session_isInSessionWaitingGame(session) ) {
++      try {
++        ::m2dev_check_shortcuts(disable_state_save, _title_control, m2dev_shortcut_state);
++      }
++      catch (e) {
++        printf("M2DEV: Shortcut exception: %s\n", e);
++      }
++    }
++
++    else {
++      m2dev_shortcut_state.load = true;
++      m2dev_shortcut_state.save = true;
++    }
++
+     if ( ::g_emu_task.getEmuKeyCurrentTotalOn(M2EpiPadFlag.SHORTCUT, false) ) {
+       local pause_pad_id = ::_play_standalone_gameloop_check_shortcut(::g_emu_task, ::g_systemdata, ::g_inputHub);
+       if ( null != pause_pad_id ){
++        m2dev_shortcut_state.load = true;
++        m2dev_shortcut_state.save = true;
+         local pause_result = ::_play_pause(session, _play_replay, _replay_mode, _title_control, pause_pad_id);
+         game_exit = pause_result.game_exit;
+         if ( game_exit || pause_result.cold_reset ) {

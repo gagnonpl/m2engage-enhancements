@@ -27,3 +27,5 @@ __pycache__/
 m2engage_enhancements.hmod
 Unpacked alldata.bin/
 replacements/
+tests/
+tools/
