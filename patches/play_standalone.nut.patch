@@ -43,15 +43,15 @@
 +    local flags = ::g_systemdata.get_value(SystemDataValueIndex.BACKUP_FLAGS);
 +    if (_save) {
 +      // The retail menu has lock fields for game indices 0 through 49.
-+      // Fail closed if we cannot check the lock.
++      // Match its unlocked default for games outside that range.
 +      if (game_index >= 50) {
-+        printf("M2DEV: No lock field for this game; save refused\n");
-+        return false;
-+      }
-+      local getter = format("get_%02d_lockdata%02d", game_index + 10, game_index);
-+      if (flags[getter]() & (1 << slot)) {
-+        printf("M2DEV: Slot is locked; save refused\n");
-+        return false;
++        printf("M2DEV: INFO: Game index %d has no lock field; treating slot as unlocked\n", game_index);
++      } else {
++        local getter = format("get_%02d_lockdata%02d", game_index + 10, game_index);
++        if (flags[getter]() & (1 << slot)) {
++          printf("M2DEV: Slot is locked; save refused\n");
++          return false;
++        }
 +      }
 +    }
 +

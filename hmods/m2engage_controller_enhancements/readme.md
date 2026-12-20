@@ -1,7 +1,7 @@
 ---
 Name: M2Engage Controller Enhancements
 Creator: Luke Gagnon
-Version: 2.0
+Version: 2.1
 Category: Sega Genesis Mini
 Project page: <https://github.com/gagnonpl/m2engage-enhancements>
 ---
