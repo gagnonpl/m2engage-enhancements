@@ -80,7 +80,7 @@ Select a player and configure a three- or six-button layout. Press the physical 
 
 If you previously configured in-game mapping to compensate for an incorrect XInput layout, you may want to restore the in-game defaults before applying a system-wide remap.
 
-**Storage:** The module builds a local modified resource archive on its first normal boot and requires approximately **107 MiB of free internal storage**. Debug Support is not required.
+**Storage:** The module builds a local modified resource archive on its first normal boot and requires approximately **107 MB of free internal storage**. Debug Support is not required.
 
 [Module source](hmods/m2engage_controller_enhancements)
 
